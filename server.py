@@ -97,7 +97,7 @@ def parse_sace_csv(raw):
         try:
             dt=datetime.strptime(row['data_hora_medicao'].strip(),'%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone(timedelta(hours=-3)))
             cm=float(row['indice'].strip().replace(',','.'))
-            if 0<=cm<=3000:linhas.append((dt,cm))
+            if -1000<=cm<=3000:linhas.append((dt,cm))
         except (KeyError,ValueError,TypeError):continue
     if not linhas:raise ValueError('CSV sem leituras válidas')
     linhas.sort(key=lambda t:t[0]);return linhas
@@ -106,7 +106,7 @@ def montar_estacao_sace(registros,fonte, *, codigo="75780000", nome="Passo São 
     instante,cm=registros[-1]
     horas=(datetime.now(timezone(timedelta(hours=-3)))-instante).total_seconds()/3600
     if horas < -1:raise ValueError('Data da medição no futuro')
-    antigo=horas>=12
+    antigo=horas>=48
     delta=None;tendencia=None
     anteriores=[(abs((instante-d).total_seconds()-3600),v) for d,v in registros[:-1] if 1800<=(instante-d).total_seconds()<=5400]
     if anteriores:
@@ -377,9 +377,9 @@ def consultar():
         idade_h=(datetime.now(timezone(timedelta(hours=-3)))-_data_rp(escolhido)).total_seconds()/3600
         escolhido=dict(escolhido)
         escolhido['horasDesdeMedicao']=round(idade_h,1)
-        escolhido['dadoAntigo']=idade_h>=12
-        escolhido['confiavel']=0<=idade_h<12
-        if idade_h>=12:
+        escolhido['dadoAntigo']=idade_h>=48
+        escolhido['confiavel']=0<=idade_h<48
+        if idade_h>=48:
             escolhido['status']='DADO_ANTIGO'
             escolhido['statusLabel']='Última medição disponível (antiga)'
             escolhido['taxaMudanca']=None
@@ -387,8 +387,8 @@ def consultar():
         dados['estacoes'].append(escolhido)
         diag_rp['fonteSelecionada']=escolhido.get('fonte')
         diag_rp['ultimaMedicaoSelecionada']=escolhido.get('dataHoraMedicao')
-        diag_rp['dadoAntigoSelecionado']=idade_h>=12
-        if idade_h>=12:
+        diag_rp['dadoAntigoSelecionado']=idade_h>=48
+        if idade_h>=48:
             dados['erros'].append('Rio Pardo: a estação 85900000 não forneceu leitura recente; exibida a última medição real, com data original.')
     else:
         dados['erros'].append('Rio Pardo: sem medições confirmadas da estação 85900000.')
@@ -503,15 +503,15 @@ def consultar_santa_maria_dcrs():
              'nivelCm':round(nivel*100,1),'nivelMetros':nivel,
              'dataHoraMedicao':dt.strftime('%d/%m/%Y %H:%M:%S'),
              'dataHoraShort':dt.strftime('%d/%m %H:%M'),
-             'confiavel':idade<12,'dadoAntigo':idade>=12,
-             'status':'DADO_ANTIGO' if idade>=12 else 'MEDICAO',
-             'taxaMudanca':tendencia if idade<12 else None,
-             'taxaMudancaValor':delta if idade<12 else None,
+             'confiavel':idade<48,'dadoAntigo':idade>=48,
+             'status':'DADO_ANTIGO' if idade>=48 else 'MEDICAO',
+             'taxaMudanca':tendencia if idade<48 else None,
+             'taxaMudancaValor':delta if idade<48 else None,
              'fonte':'Defesa Civil RS (DCRS-00027)',
              'horasDesdeMedicao':round(idade,1)}
         diag.update(automatico=True,ultimaMedicao=est['dataHoraMedicao'],
                     nivelMetros=nivel,registrosValidos=len(leituras),
-                    dadoAntigo=idade>=12,
+                    dadoAntigo=idade>=48,
                     observacao='Verificar compatibilidade do referencial altimétrico com as cotas 68,90/69,00 m.')
         return est,diag
     except Exception as exc:
@@ -556,7 +556,7 @@ def consultar_arroio_dcrs():
         if not leituras:raise ValueError('Nenhuma medição válida na resposta da estação DCRS-00104')
         leituras.sort(key=lambda x:x[0]); instante,nivel,variacao=leituras[-1]
         idade=(agora-instante).total_seconds()/3600
-        # A última leitura é mantida, mas identificada como antiga quando >12h.
+        # A última leitura é mantida, mas identificada como antiga quando >=48h.
         delta=None
         if isinstance(variacao,(int,float)) and not isinstance(variacao,bool) and math.isfinite(variacao):
             delta=round(variacao*100,1)
@@ -634,13 +634,13 @@ def ana_por_codigo(nome,codigo):
     horas=(agora-instante).total_seconds()/3600
     diag.update({"ultimaMedicao":instante.isoformat(),"horasDesdeMedicao":round(horas,1),"nivelBrutoCm":nivel})
     # Segurança: não publicar valores antigos como leitura operacional atual.
-    if horas<0 or horas>24:
+    if horas<0 or horas>=48:
         diag["observacao"]="Dado antigo ou horário inconsistente; não publicado como atual"
         return None,diag
     if nome=='Arroio do Meio':
         # Cota em centímetros; apenas estação 86878700, com horário validado.
-        if horas>12:
-            diag['observacao']='Leitura superior a 12 horas; não publicada como atual'
+        if horas>=48:
+            diag['observacao']='Leitura com 48 horas ou mais; não publicada como atual'
             return None,diag
         return {'codigoEstacao':codigo,'nomeEstacao':'Arroio do Meio',
             'municipio':nome,'rio':'RIO TAQUARI','nivelCm':nivel,
@@ -1038,10 +1038,139 @@ def obter_bacia_geojson(chave):
     except Exception as exc:
         return {'error':{'message':('Limites oficiais não disponíveis: '+str(exc))[:450]+'. Para funcionamento offline, adicione bacias/uruguai.geojson, bacias/guaiba.geojson e bacias/litoranea.geojson (dados oficiais).'}}
 
+
+# Estações adicionais: descoberta dos relatórios oficiais, sem inventar coordenadas.
+from concurrent.futures import ThreadPoolExecutor
+EXP_LOCK=threading.Lock()
+EXP_CACHE={}
+class SaceLinks(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.links=[]; self.href=None; self.parts=[]
+    def handle_starttag(self,tag,attrs):
+        if tag=='a': self.href=dict(attrs).get('href'); self.parts=[]
+    def handle_data(self,data):
+        if self.href: self.parts.append(data)
+    def handle_endtag(self,tag):
+        if tag=='a' and self.href:
+            self.links.append((self.href,' '.join(self.parts).strip())); self.href=None
+
+def sace_text(raw):
+    return raw.decode('utf-8','replace') if b'\xef\xbf\xbd' not in raw and '\ufffd' not in raw.decode('utf-8','replace') else raw.decode('latin-1')
+# Coordenadas de referência: relatórios SGB e nota técnica MCTI.
+EXTRAS_FIXOS={
+ 'uruguai':{'74100000':('Iraí',-27.1756,-53.2297,False)},
+ 'guaiba':{}
+}
+def codigo_extra(codigo):
+    if codigo=='7410000': return '74100000'
+    if codigo=='2851072': return '02851072'
+    if codigo=='2850045': return '02850045'
+    return codigo+'0' if codigo.isdigit() and len(codigo)==7 else codigo
+
+def completar_extras(bacia, estacoes):
+    for codigo,(nome,lat,lon,chuva) in EXTRAS_FIXOS.get(bacia,{}).items():
+        e=next((x for x in estacoes if x['codigo']==codigo or normal(x['nome'])==normal(nome)),None)
+        if e is None:
+            e={'codigo':codigo,'nome':nome,'bacia':bacia,'url':'https://sace.sgb.gov.br/'+bacia+'/', 'erro':'Relatório individual ainda não localizado na lista SACE'}
+            estacoes.append(e)
+        e.update(codigo=codigo,latitude=lat,longitude=lon,pluviometrica=chuva)
+        if chuva:
+            for k in ('nivel','alerta','inundacao','tendencia','delta','erro_referencia'): e.pop(k,None)
+    return estacoes
+
+# Referências em centímetros, transcritas dos relatórios SGB enviados em 01/12/2026.
+COTAS_PRINTS = {
+ 'uruguai': {'porto lucena':(800,900,1000),'garruchos':(1300,1400,1500),'porto maua':(800,950,1050),'alto uruguai':(1700,1900,2100),'itapiranga':(500,600,730),'irai':(500,600,800),'dom pedrito':(940,1020,1100),'ponte ibicui da armada':(400,500,590),'quarai':(600,750,950)},
+ 'guaiba': {'barra do fao':(400,600,1000),'porto mariante':(700,1100,1400),'bom retiro do sul montante':(900,1200,1650),'linha jose julio':(650,1000,2450),'santa tereza':(600,900,1500),'triunfo':(350,400,470),'cais maua c6':(190,260,300)}
+}
+def cm_relatorio(valor):
+    # No relatório em português, ponto separa milhares e vírgula separa decimais.
+    return float(valor.replace('.', '').replace(',', '.'))
+
+def aplicar_cotas_print(bacia, d):
+    if bacia=='guaiba' and normal(d['nome'])=='dona francisca':
+        d.pop('alerta',None)
+        d.update(inundacao=7.50, referencia='Relatório SGB 01/12/2026', sem_cota_alerta=True)
+        return
+    ref=COTAS_PRINTS.get(bacia,{}).get(normal(d['nome']))
+    if ref:
+        d.update(atencao=ref[0]/100, alerta=ref[1]/100, inundacao=ref[2]/100, referencia='Relatório SGB 01/12/2026')
+
+def sace_extra(bacia):
+    url='https://sace.sgb.gov.br/niveis/estacoes_lista.php?bacia='+bacia
+    raw,_,_=fetch_sace(url); parser=SaceLinks(); parser.feed(sace_text(raw))
+    itens=[]
+    for href,label in parser.links:
+        u=urljoin(url,href); m=re.match(r'([\w-]+)\s*-\s*(.+)',label)
+        if m and urlparse(u).hostname=='sace.sgb.gov.br' and 'relatorio.php' in u:
+            codigo,nome=m.groups(); codigo=codigo_extra(codigo)
+            if codigo in ('02850045','02851072') or normal(nome) in ('vacaria','ibiraiaras'): continue
+            itens.append((codigo,nome,u))
+    if not itens: raise ValueError('Lista oficial sem links de estações reconhecidos')
+    def ler(item):
+        codigo,nome,u=item; d={'codigo':codigo,'nome':nome,'url':u,'bacia':bacia}
+        try:
+            raw,_,_=fetch_sace(u); html=sace_text(raw); a=SaceLinks(); a.feed(html)
+            texto=unescape(re.sub(r'<[^>]+>',' ',html)); texto=re.sub(r'\s+',' ',texto)
+            for chave,rotulo in [('alerta','alerta'),('inundacao','inundação')]:
+                ref=re.search(r'Cota de '+rotulo+r'\s*[:=]?\s*(?:>=|≥|>|&gt;=)?\s*(-?\d+(?:\.\d{3})*(?:,\d+)?)',texto,re.I)
+                if ref: d[chave]=cm_relatorio(ref.group(1))/100
+            aplicar_cotas_print(bacia,d)
+            # O cabeçalho oficial é uma segunda fonte da mesma estação.
+            leitura=re.search(r'(-?\d+(?:\.\d{3})*(?:,\d+)?)\s*Cota\s*\(cm\)',texto,re.I)
+            hora=re.search(r'Última medição\s*:\s*(\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}(?::\d{2})?)',texto,re.I)
+            registros=[]
+            situacao=re.search(r'Situação\s*:\s*(Normal(?:idade)?|Atenção|Alerta(?: de inundação)?|Inundação)',texto,re.I)
+            if situacao: d['situacao_oficial']=normal(situacao.group(1))
+            if leitura and hora:
+                h=hora.group(1); dt=datetime.strptime(h,'%d/%m/%Y %H:%M:%S' if len(h)==19 else '%d/%m/%Y %H:%M').replace(tzinfo=timezone(timedelta(hours=-3)))
+                registros.append((dt,cm_relatorio(leitura.group(1))))
+            for h,t in a.links:
+                csvurl=urljoin(u,h)
+                if 'cota' in normal(t) and 'csv' in normal(t) and urlparse(csvurl).hostname=='sace.sgb.gov.br':
+                    try:
+                        raw,_,_=fetch_sace(csvurl,'text/csv,*/*'); registros.extend(parse_sace_csv(raw))
+                    except Exception as exc: d['erro_csv']=str(exc)[:180]
+                    break
+            if leitura and hora:
+                # Cabeçalho e situação pertencem ao mesmo instante; CSV só fornece histórico anterior.
+                registros=[(d,v) for d,v in registros if d<dt]+[(dt,cm_relatorio(leitura.group(1)))]
+            if registros:
+                e=montar_estacao_sace(sorted(set(registros)),'SACE/SGB',codigo=codigo,nome=nome,municipio=nome,rio='',inundacao_cm=(d.get('inundacao') or 1e9)*100,latitude=None,longitude=None)
+                d.update(nivel=e['nivelMetros'],hora=e['dataHoraMedicao'],tendencia=e['taxaMudanca'],delta=e['taxaMudancaValor'],antigo=e['dadoAntigo'])
+            else: d['erro']='Sem medição válida no relatório ou CSV'
+            if not d.get('sem_cota_alerta') and ('alerta' not in d or 'inundacao' not in d or not 0 < d['alerta'] < d['inundacao']):
+                d['erro_referencia']='Cotas oficiais incompletas ou inconsistentes'
+            if 'nivel' in d and not d.get('erro_referencia') and not d.get('antigo'):
+                calculada='inundacao' if d['nivel']>=d['inundacao'] else 'alerta' if not d.get('sem_cota_alerta') and d['nivel']>=d['alerta'] else 'normal'
+                oficial=d.get('situacao_oficial','')
+                esperada='inundacao' if oficial=='inundacao' else 'alerta' if oficial.startswith('alerta') else 'normal' if oficial in ('normal','normalidade','atencao') else None
+                if d.get('sem_cota_alerta') or esperada==calculada: d['classificacao_validada']=calculada
+                else: d['erro_referencia']='Situação oficial ausente ou divergente da classificação calculada; verificar relatório'
+        except Exception as exc: d['erro']=str(exc)[:180]
+        aplicar_cotas_print(bacia,d)
+        return d
+    with ThreadPoolExecutor(max_workers=8) as pool: return list(pool.map(ler,itens))
+
+def expansao_sace():
+    with EXP_LOCK:
+        if time.time()-EXP_CACHE.get('time',0)<300: return EXP_CACHE['data']
+        data={}
+        for b in ('uruguai','guaiba'):
+            try: data[b]={'estacoes':sace_extra(b)}
+            except Exception as exc: data[b]={'estacoes':[],'erro':str(exc)}
+        for b in data:
+            completar_extras(b,data[b]['estacoes'])
+            for e in data[b]['estacoes']: aplicar_cotas_print(b,e)
+        EXP_CACHE.update(time=time.time(),data=data); return data
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,directory=str(ROOT),**kwargs)
     def do_GET(self):
+        if self.path.split("?")[0]=="/api/sace-expansao":
+            body=json.dumps(expansao_sace(),ensure_ascii=False).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body); return
         if self.path.split('?')[0] == '/api/bacias':
             query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             chave=query.get('regiao',[''])[0]
